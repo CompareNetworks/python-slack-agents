@@ -193,3 +193,68 @@ async def test_input_required_with_no_text_or_files_shows_affordance(monkeypatch
     res = await p.call_tool("helper", {"message": "x"}, UCC, store)
     assert res["content"] == "(the agent needs more input)"
     assert res["is_error"] is False
+
+
+class _NotFoundClient(FakeClient):
+    """Raises per `script`: an exception instance is raised, anything else returned."""
+
+    def __init__(self, script):
+        super().__init__(None)
+        self.script = list(script)
+
+    async def send(self, message, context_id, task_id=None, files=None, push_config=None):
+        self.sent.append((message, context_id, task_id))
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+async def _scripted(monkeypatch, script):
+    fake = _NotFoundClient(script)
+    monkeypatch.setattr(a2a_agent, "A2AClient", lambda **kw: fake)
+    p = a2a_agent.Provider(url="http://x", server_id="helper")
+    await p.initialize()
+    return p, fake
+
+
+async def test_task_not_found_clears_task_id_and_retries_once(monkeypatch, store):
+    from a2a.utils.errors import TaskNotFoundError
+
+    p, fake = await _scripted(
+        monkeypatch, [TaskNotFoundError(), A2AResult("completed", "ok", "ctx1", "t2")]
+    )
+    await store.set("a2a:ctx:helper", "T1", {"context_id": "ctx1", "task_id": "dead"})
+    res = await p.call_tool("helper", {"message": "hi"}, UCC, store)
+    assert res["is_error"] is False and res["content"] == "ok"
+    assert fake.sent == [("hi", "ctx1", "dead"), ("hi", "ctx1", None)]
+    assert await store.get("a2a:ctx:helper", "T1") == {"context_id": "ctx1"}
+
+
+async def test_task_not_found_on_retry_returns_error_without_looping(monkeypatch, store):
+    from a2a.utils.errors import TaskNotFoundError
+
+    p, fake = await _scripted(monkeypatch, [TaskNotFoundError(), TaskNotFoundError()])
+    await store.set("a2a:ctx:helper", "T1", {"context_id": "ctx1", "task_id": "dead"})
+    res = await p.call_tool("helper", {"message": "hi"}, UCC, store)
+    assert res["is_error"] is True
+    assert len(fake.sent) == 2
+    assert await store.get("a2a:ctx:helper", "T1") == {"context_id": "ctx1"}
+
+
+async def test_other_errors_do_not_retry_or_clear_task_id(monkeypatch, store):
+    p, fake = await _scripted(monkeypatch, [RuntimeError("boom")])
+    await store.set("a2a:ctx:helper", "T1", {"context_id": "ctx1", "task_id": "live"})
+    res = await p.call_tool("helper", {"message": "hi"}, UCC, store)
+    assert res["is_error"] is True
+    assert len(fake.sent) == 1
+    assert await store.get("a2a:ctx:helper", "T1") == {"context_id": "ctx1", "task_id": "live"}
+
+
+async def test_task_not_found_without_task_id_is_not_retried(monkeypatch, store):
+    from a2a.utils.errors import TaskNotFoundError
+
+    p, fake = await _scripted(monkeypatch, [TaskNotFoundError()])
+    res = await p.call_tool("helper", {"message": "hi"}, UCC, store)
+    assert res["is_error"] is True
+    assert len(fake.sent) == 1

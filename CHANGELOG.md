@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-09
+
+### Fixed
+
+- A2A: a thread whose cached task id was lost on the remote agent (restart, wiped task store) no longer fails every later reply with `TaskNotFoundError`. On a task-not-found error (matched by type) for a send that carried a task id, the dead id is dropped from storage (the context id is kept) and the message is retried once as a new task. A second failure, or any other error, is returned as before.
+
 ## [0.9.4] - 2026-10-21
 
 ### Fixed
