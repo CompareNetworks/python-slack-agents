@@ -34,6 +34,15 @@ def _derive_oauth_subkeys() -> tuple[bytes, bytes]:
     return derive_subkeys(root)
 
 
+def _is_task_not_found(exc: BaseException) -> bool:
+    """True if `exc` (or any exception nested in a group/cause chain) is A2A TaskNotFoundError."""
+    from a2a.utils.errors import TaskNotFoundError  # noqa: PLC0415
+
+    from slack_agents.oauth.errors import flatten_exceptions  # noqa: PLC0415
+
+    return any(isinstance(x, TaskNotFoundError) for x in flatten_exceptions(exc))
+
+
 def _slug(name: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-")
     return s or "a2a-agent"
@@ -302,9 +311,34 @@ class Provider(BaseToolProvider):
 
         try:
             client = await self._get_client(user_conversation_context)
-            r = await client.send(
-                arguments["message"], context_id, task_id, files=uploads, push_config=push_config
-            )
+            try:
+                r = await client.send(
+                    arguments["message"],
+                    context_id,
+                    task_id,
+                    files=uploads,
+                    push_config=push_config,
+                )
+            except Exception as first:
+                if task_id is None or not _is_task_not_found(first):
+                    raise
+                # The agent lost this task (restart, wiped task store). Drop the dead
+                # task id, keep the context, and start a fresh task once.
+                logger.warning(
+                    "A2A %s: task %s not found; clearing it and retrying as a new task",
+                    self._server_key,
+                    task_id,
+                )
+                await storage.set(ctx_ns, thread_id, {"context_id": context_id})
+                task_id = None
+                push_config = self._new_push_config() if self._push_enabled else None
+                r = await client.send(
+                    arguments["message"],
+                    context_id,
+                    None,
+                    files=uploads,
+                    push_config=push_config,
+                )
         except Exception as e:
             if self._oauth_mode:
                 from slack_agents.oauth.errors import (  # noqa: PLC0415
